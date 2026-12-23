@@ -24,6 +24,11 @@ trade:
   buy_amount: 0.0001 # Amount of SOL to spend when buying (in SOL)
   buy_slippage: 0.3 # Maximum acceptable price deviation (0.3 = 30%)
   sell_slippage: 0.3
+  # Desk size is always 8% of the current quote balance; buy_amount is not the size.
+  # Stop is -6% from entry and is recorded before the buy.
+  # Trail arms after +12%. Distance below the high is unset until Aries names it;
+  # an unset distance refuses every entry. Do not fill this in.
+  trail_distance: null
 
   # Exit strategy configuration
   exit_strategy: "time_based" # Options: "time_based", "tp_sl", "manual"

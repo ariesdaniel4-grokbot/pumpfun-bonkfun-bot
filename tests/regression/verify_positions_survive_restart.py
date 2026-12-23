@@ -82,6 +82,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import base58  # noqa: E402
+from _desk import arm_trader  # noqa: E402
 from _fakes import _report, _until  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
@@ -878,6 +879,12 @@ async def _trader_run(
     trader.positions.manage = manage
     trader._cleanup_resources = cleanup  # noqa: SLF001
     trader._stored_tokens = stored_tokens  # noqa: SLF001
+    trader._desk_tmp = tempfile.TemporaryDirectory()
+    arm_trader(
+        trader,
+        [str(token.mint) for token in tokens],
+        Path(trader._desk_tmp.name),
+    )
     return trader, events, release
 
 

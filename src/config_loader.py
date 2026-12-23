@@ -12,6 +12,7 @@ from core.keystore import resolve_keystore_path
 from interfaces.core import Platform
 from platforms.launchlab_presets import resolve_platform_configs
 from trading.checks.pipeline import DEFAULT_BUDGET as DEFAULT_CHECK_BUDGET
+from trading.desk_risk import trail_distance_error
 from trading.settings import ENTRIES, entry_error
 
 # Existing validation rules (keeping all existing ones)
@@ -298,6 +299,7 @@ def validate_config(config: dict) -> None:
 
     validate_cleanup_config(config)
     validate_checks_config(config)
+    validate_trail_distance(config)
 
     trade = config.get("trade") or {}
     error = entry_error(
@@ -361,6 +363,20 @@ def validate_cleanup_config(config: dict) -> None:
         raise ValueError(  # noqa: TRY003
             "cleanup.burn_given_up_below needs cleanup.mode post_session or after_sell"
         )
+
+
+def validate_trail_distance(config: dict) -> None:
+    """`trade.trail_distance` is null/omitted, or a fraction in (0, 1).
+
+    Omitted stays unset: RISK refuses every entry until Aries names the
+    distance. A config cannot substitute another number as a desk rule.
+    """
+    trade = config.get("trade")
+    if not isinstance(trade, dict) or "trail_distance" not in trade:
+        return
+    error = trail_distance_error(trade.get("trail_distance"))
+    if error:
+        raise ValueError(error)
 
 
 def validate_checks_config(config: dict) -> None:

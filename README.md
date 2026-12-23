@@ -95,7 +95,7 @@ Each YAML file in `bots/` is one bot, and its comments explain the settings. Sta
 
 `platform` is `"pump_fun"`, `"launchlab"`, `"lets_bonk"` or `"stonk_fun"`. pump.fun works with all four listeners; the LaunchLab platforms work with `blocks`, `geyser` and `shreds`, not `logs`. The bot refuses an invalid pair at startup.
 
-`pump_bot` runs every bot with `enabled: true`. Only `bot-sniper-1-geyser.yaml` ships enabled. Without a Geyser endpoint, disable it and enable another, or run one file with `--config`.
+`pump_bot` runs every bot with `enabled: true`. Every shipped config is `enabled: false`. Desk risk rules are in [docs/desk-risk.md](docs/desk-risk.md): size is 8% of the current balance, the -6% stop is recorded before the buy, trail distance stays unset, and a buy needs the SCOUT → FILTER → MEMORY path plus Aries Daniel's approval.
 
 ### 5. Run
 

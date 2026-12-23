@@ -24,14 +24,16 @@ from core.priority_fee.manager import PriorityFeeManager
 from core.pubkeys import (
     USDC_MINT,
     WSOL_MINT,
+    cached_quote_token_program,
+    is_sol_paired,
     normalize_quote_mint,
     quote_decimals,
+    quote_units_per_token,
     resolve_quote_amounts,
     resolve_quote_mint,
     resolve_quote_token_program,
 )
 from core.slot_clock import SlotClock
-from platforms.pumpfun.block0_tax import Block0TaxRate
 from core.wallet import Wallet
 from interfaces.core import Platform, TokenInfo, TradeFailureReason
 from monitoring.listener_factory import ListenerFactory
@@ -40,6 +42,7 @@ from platforms.launchlab_presets import (
     resolve_platform_configs,
     traded_platform_configs,
 )
+from platforms.pumpfun.block0_tax import Block0TaxRate
 from trading import trade_log
 from trading.base import TradeResult
 from trading.checks import (
@@ -49,12 +52,20 @@ from trading.checks import (
     load_checks,
 )
 from trading.checks.builtin import BUILTINS
+from trading.desk_risk import (
+    DEFAULT_CLEARANCES_FILE,
+    DEFAULT_STATE_FILE,
+    DeskRisk,
+    size_from_balance,
+    stop_price,
+)
 from trading.intake import TokenIntake
 from trading.migration import MigrationResolver
 from trading.platform_aware import PlatformAwareBuyer, PlatformAwareSeller
 from trading.pnl import lamports_to_sol
 from trading.position_manager import PositionManager
 from trading.position_store import PositionStore
+from trading.pricing import read_price
 from trading.settings import TraderSettings, entry_error
 from utils.logger import get_logger
 
@@ -303,6 +314,11 @@ class UniversalTrader:
             check_context=check_context,
         )
 
+        self.desk_risk = DeskRisk(
+            trail_distance=settings.trail_distance,
+            clearances_file=(settings.desk_clearances_file or DEFAULT_CLEARANCES_FILE),
+            state_file=settings.desk_risk_file or DEFAULT_STATE_FILE,
+        )
         self.positions = PositionManager(
             settings,
             seller=self.seller,
@@ -315,6 +331,7 @@ class UniversalTrader:
                 if settings.positions_file
                 else None
             ),
+            desk_risk=self.desk_risk,
         )
         # A buy sent is on disk before it confirms, so a shutdown or crash
         # while it is in flight does not lose the coin.
@@ -650,7 +667,12 @@ class UniversalTrader:
                     self.traded_token_programs.get(str(mint)) for mint in mints_list
                 ]
                 force_burn = settings.cleanup_force_close_with_burn
-                if force_burn and not self.positions.monitors:
+                keeps_bought = (
+                    getattr(self.positions, "marry_mode", False)
+                    or getattr(self.positions, "exit_strategy", "") == "manual"
+                    or not self.positions.monitors
+                )
+                if force_burn and keeps_bought:
                     force_burn = False
                     if post_session:
                         logger.info(
@@ -724,7 +746,7 @@ class UniversalTrader:
                 with contextlib.suppress(asyncio.CancelledError):
                     await waiting
 
-    async def _handle_token(self, token_info: TokenInfo) -> bool:
+    async def _handle_token(self, token_info: TokenInfo) -> bool:  # noqa: C901, PLR0911, PLR0912
         """Handle a new token creation event.
 
         Returns:
@@ -752,6 +774,11 @@ class UniversalTrader:
                 return
             token_quote_mint = normalize_quote_mint(token_info.quote_mint)
 
+            refusal = await self._desk_entry_refusal(token_info)
+            if refusal:
+                logger.info(f"Skipping {token_info.symbol} - {refusal}")
+                return False
+
             # Wait for pool/curve to stabilize (unless in extreme fast mode)
             if not self.extreme_fast_mode:
                 trade_log.save_token_info(token_info)
@@ -766,12 +793,18 @@ class UniversalTrader:
                     logger.info(f"Skipping {token_info.symbol} - {skip_reason}")
                     return False
 
+            prepared = await self._prepare_desk_entry(token_info, token_quote_mint)
+            if prepared is None:
+                return False
+            size, entry_price = prepared
+
             # The buyer names the venue once it has read whether the curve
             # has graduated.
             logger.info(
-                f"Buying {self.quote_amounts[token_quote_mint]:.6f} of quote "
+                f"Buying {size:.6f} of quote "
                 f"{token_quote_mint} worth of {token_info.symbol} "
-                f"({token_info.mint})..."
+                f"({token_info.mint}); stop recorded at "
+                f"{stop_price(entry_price):.6g} before the buy..."
             )
             # Only a pump.fun launch can land in its own creation slot.
             if (
@@ -802,6 +835,140 @@ class UniversalTrader:
         except Exception:
             logger.exception(f"Error handling token {token_info.symbol}")
         return True
+
+    async def _desk_held_raw(self, token_info: TokenInfo) -> int | None:
+        """Raw coin balance in the wallet; None when the read failed."""
+        program = token_info.token_program_id
+        try:
+            if program is None:
+                mint_account = await self.solana_client.get_account_info(
+                    token_info.mint, commitment="confirmed"
+                )
+                program = mint_account.owner
+            account = self.wallet.get_associated_token_address(token_info.mint, program)
+            return await self.solana_client.get_token_account_balance(account)
+        except ValueError:
+            return 0
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"Could not read {token_info.symbol} balance before entry: {e}"
+            )
+            return None
+
+    async def _coin_already_held(self, token_info: TokenInfo) -> bool:
+        """Whether a second buy would average down: file, session, or wallet."""
+        mint = str(token_info.mint)
+        stored = getattr(self.positions, "stored_mints", None)
+        if callable(stored) and mint in stored():
+            return True
+        if token_info.mint in self.traded_mints:
+            return True
+        held = await self._desk_held_raw(token_info)
+        # An unreadable balance cannot prove the wallet is flat.
+        return held is None or held > 0
+
+    async def _desk_entry_refusal(self, token_info: TokenInfo) -> str | None:
+        """RISK refusal for this coin, or None when the static rules pass."""
+        # Trail, path, approval and cooldown need no chain read. The hold
+        # check does, and an unreadable balance refuses rather than average down.
+        early = self.desk_risk.refuse_entry(
+            str(token_info.mint),
+            held=False,
+            marry_mode=self.positions.marry_mode,
+        )
+        if early:
+            return early
+        held = await self._coin_already_held(token_info)
+        if held:
+            return "already holding this coin; never average down"
+        return None
+
+    async def _desk_quote_balance(self, quote_mint: Pubkey) -> float | None:
+        """Current wallet balance in whole units of `quote_mint`; None on failure."""
+        try:
+            if is_sol_paired(quote_mint):
+                lamports = await self.solana_client.get_sol_balance(self.wallet.pubkey)
+                return lamports / quote_units_per_token(WSOL_MINT)
+            program = cached_quote_token_program(quote_mint)
+            if program is None:
+                program = await resolve_quote_token_program(
+                    quote_mint, self.solana_client.get_account_info
+                )
+            account = self.wallet.get_associated_token_address(quote_mint, program)
+            raw = await self.solana_client.get_token_account_balance(account)
+            return raw / quote_units_per_token(quote_mint)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not read the wallet's quote balance: {e}")
+            return None
+
+    async def _desk_entry_price(self, token_info: TokenInfo) -> float | None:
+        """Price used to record the -6% stop before the buy; None if unreadable."""
+        try:
+            price, _venue = await read_price(token_info, self.platform_implementations)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"Could not read {token_info.symbol}'s price before entry: {e}"
+            )
+            return None
+        if price is None or price <= 0:
+            return None
+        return price
+
+    def _apply_desk_size(
+        self, quote_mint: Pubkey, size: float, entry_price: float
+    ) -> None:
+        """Spend `size` quote units on the next buy, including extreme_fast_mode."""
+        self.buyer.amount = size
+        self.buyer.quote_amounts[quote_mint] = size
+        self.quote_amounts[quote_mint] = size
+        if self.buyer.extreme_fast_mode and entry_price > 0:
+            tokens = size / entry_price
+            self.buyer.extreme_fast_token_amount = max(1, int(tokens))
+
+    async def _prepare_desk_entry(
+        self, token_info: TokenInfo, quote_mint: Pubkey
+    ) -> tuple[float, float] | None:
+        """Read balance and price, size at 8%, record the -6% stop; None to skip.
+
+        The stop is on disk before this returns, so a buy cannot go out without
+        it. extreme_fast_mode still spends the 8% size: the token count is
+        derived from that size and the price just read.
+        """
+        balance = await self._desk_quote_balance(quote_mint)
+        if balance is None:
+            logger.info(
+                f"Skipping {token_info.symbol} - current balance could not be read"
+            )
+            return None
+        size = size_from_balance(balance)
+        if size <= 0:
+            logger.info(
+                f"Skipping {token_info.symbol} - 8% of the current balance is zero"
+            )
+            return None
+        entry_price = await self._desk_entry_price(token_info)
+        if entry_price is None:
+            logger.info(
+                f"Skipping {token_info.symbol} - no price to set the -6% stop from"
+            )
+            return None
+        try:
+            planned = self.desk_risk.record_planned_entry(
+                str(token_info.mint), entry_price=entry_price, size=size
+            )
+        except (OSError, ValueError) as e:
+            logger.info(
+                f"Skipping {token_info.symbol} - could not record the stop "
+                f"before the buy: {e}"
+            )
+            return None
+        logger.info(
+            f"RISK recorded stop {planned.stop_price:.6g} "
+            f"(-6% from {planned.entry_price:.6g}) and size {planned.size:.6g} "
+            f"(8% of {balance:.6g}) for {token_info.symbol} before the buy"
+        )
+        self._apply_desk_size(quote_mint, size, entry_price)
+        return size, entry_price
 
     async def _handle_successful_buy(
         self, token_info: TokenInfo, buy_result: TradeResult

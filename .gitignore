@@ -1,6 +1,8 @@
 trades/*
 # open positions, resumed on restart; written by the bot
 positions/
+# desk path and approval records Aries writes; not a bot config
+desk/
 # encrypted keystores written by pump_bot_wallet, and its temporary files
 *.enc
 .*.enc.*

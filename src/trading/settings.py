@@ -77,6 +77,14 @@ class TraderSettings:
     exit_strategy: str = "time_based"
     take_profit_percentage: float | None = None
     stop_loss_percentage: float | None = None
+    # Fraction of the high the trailing stop sits below, once price is +12%.
+    # None: Aries has not named the distance; entries are refused.
+    trail_distance: float | None = None
+    # Desk path and approval records; None uses desk/clearances.json.
+    desk_clearances_file: str | None = None
+    # Stop cooldown and planned stops across restarts; None uses
+    # positions/desk-risk.json.
+    desk_risk_file: str | None = None
     max_hold_time: int | None = None
     price_check_interval: int = 10
     max_exit_sell_attempts: int = DEFAULT_MAX_EXIT_SELL_ATTEMPTS

@@ -42,6 +42,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _desk import arm_trader  # noqa: E402
 from _fakes import _report  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
@@ -181,9 +182,21 @@ def _trader(client: _Client, floor: float | None) -> UniversalTrader:
     async def nothing(*_a: object, **_k: object) -> None:
         return None
 
-    trader.buyer = SimpleNamespace(execute=execute)
+    trader.buyer = SimpleNamespace(
+        execute=execute,
+        amount=0.01,
+        quote_amounts={WSOL_MINT: 0.01},
+        extreme_fast_mode=True,
+        extreme_fast_token_amount=20,
+    )
     trader._handle_failed_buy = nothing  # noqa: SLF001
-    trader.positions = SimpleNamespace(wait_for_free_slot=nothing)
+    trader.positions = SimpleNamespace(
+        wait_for_free_slot=nothing,
+        stored_mints=lambda: set(),
+        marry_mode=False,
+    )
+    trader.traded_mints = set()
+    trader._balance_read = None
     return trader
 
 
@@ -210,25 +223,28 @@ async def _floor_problems() -> list[str]:
     try:
         client = _Client([0.05, 0.04, 0.5])
         trader = _trader(client, 0.1)
+        coin = _coin()
+        desk_tmp = tempfile.TemporaryDirectory()
+        arm_trader(trader, [str(coin.mint)], Path(desk_tmp.name))
         await trader._read_balance()  # noqa: SLF001 - what `start` runs first
-        await trader._handle_token(_coin())  # noqa: SLF001
+        await trader._handle_token(coin)  # noqa: SLF001
         await _settle(trader)
         if client.events != ["read"]:
             problems.append(f"below the floor, at once: {client.events}")
         trader._balance_read_at -= trader._LOW_BALANCE_RECHECK + 1  # noqa: SLF001
-        await trader._handle_token(_coin())  # noqa: SLF001
+        await trader._handle_token(coin)  # noqa: SLF001
         await _settle(trader)
         if client.events != ["read", "read"]:
             problems.append(f"below the floor, after the recheck: {client.events}")
         if logs.count(logging.WARNING, "below trade.min_wallet_balance") != 1:
             problems.append("the low balance was not warned exactly once")
         trader._balance_read_at -= trader._LOW_BALANCE_RECHECK + 1  # noqa: SLF001
-        await trader._handle_token(_coin())  # noqa: SLF001
+        await trader._handle_token(coin)  # noqa: SLF001
         await _settle(trader)
         if logs.count(logging.INFO, "back above trade.min_wallet_balance") != 1:
             problems.append("the balance back above was not logged once")
         client.events.clear()
-        await trader._handle_token(_coin())  # noqa: SLF001
+        await trader._handle_token(coin)  # noqa: SLF001
         await _settle(trader)
         if client.events != ["buy", "read"]:
             problems.append(f"above the floor: {client.events}, want a buy then a read")
@@ -239,11 +255,14 @@ async def _floor_problems() -> list[str]:
 
         plain = _Client([0.0])
         trader = _trader(plain, None)
+        plain_coin = _coin()
+        arm_trader(trader, [str(plain_coin.mint)], Path(desk_tmp.name))
         await trader._read_balance()  # noqa: SLF001
-        await trader._handle_token(_coin())  # noqa: SLF001
+        await trader._handle_token(plain_coin)  # noqa: SLF001
         await _settle(trader)
         if plain.events != ["buy"]:
             problems.append(f"without a floor: {plain.events}, want only the buy")
+        desk_tmp.cleanup()
     finally:
         logging.getLogger().removeHandler(logs)
     return problems
