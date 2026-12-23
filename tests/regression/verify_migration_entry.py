@@ -73,6 +73,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import base58  # noqa: E402
 import yaml  # noqa: E402
+from _desk import arm_trader  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
 
@@ -743,6 +744,13 @@ def check_f_continuous_and_trader() -> bool:  # noqa: C901, PLR0915
             return None
 
         trader._resolve_quote_token_programs = no_quotes  # noqa: SLF001
+        mints = [
+            str(event.mint)
+            for event in getattr(listener, "events", [])
+            if getattr(event, "mint", None) is not None
+        ]
+        trader._desk_tmp = tempfile.TemporaryDirectory()
+        arm_trader(trader, mints, Path(trader._desk_tmp.name))
         return trader
 
     bought: list = []

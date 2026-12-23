@@ -56,6 +56,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import yaml  # noqa: E402
+from _desk import arm_trader  # noqa: E402
 from _fakes import _check  # noqa: E402
 from solders.account import Account  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
@@ -576,16 +577,30 @@ def _trader(events: list[str], checks: list[ConfiguredCheck], *, fast: bool) -> 
     async def nothing(*_a: object, **_k: object) -> None:
         return None
 
-    trader.buyer = SimpleNamespace(execute=execute)
+    trader.buyer = SimpleNamespace(
+        execute=execute,
+        amount=0.01,
+        quote_amounts={WSOL_MINT: 0.01},
+        extreme_fast_mode=fast,
+        extreme_fast_token_amount=20,
+    )
     trader._handle_failed_buy = nothing  # noqa: SLF001
-    trader.positions = SimpleNamespace(wait_for_free_slot=nothing)
+    trader.positions = SimpleNamespace(
+        wait_for_free_slot=nothing,
+        stored_mints=lambda: set(),
+        marry_mode=False,
+    )
+    trader.traded_mints = set()
+    trader._pre_buy_desk_tmp = tempfile.TemporaryDirectory()
     return trader
 
 
 async def check_free_checks_cost_no_rpc() -> bool:
     events: list[str] = []
     trader = _trader(events, [ConfiguredCheck(MayhemCheck())], fast=True)
-    await trader._handle_token(_coin())  # noqa: SLF001
+    coin = _coin()
+    arm_trader(trader, [str(coin.mint)], Path(trader._pre_buy_desk_tmp.name))
+    await trader._handle_token(coin)  # noqa: SLF001
     ok = events == ["buy"]
     return _check("free checks: no RPC before the buy", ok, str(events))
 
@@ -617,6 +632,11 @@ async def check_single_token_waits_past_refusal() -> bool:
             return "too concentrated" if coin.symbol == "FIRST" else None
 
     trader = _trader(events, [ConfiguredCheck(_RefusesFirst())], fast=True)
+    arm_trader(
+        trader,
+        [str(first.mint), str(second.mint), str(stale.mint)],
+        Path(trader._pre_buy_desk_tmp.name),
+    )
     real_intake = trader.intake
     trader.intake = SimpleNamespace(
         wait_for_token=wait_for_token,
@@ -663,7 +683,9 @@ async def check_chain_check_after_wait() -> bool:
     try:
         trader = _trader(events, [ConfiguredCheck(_ChainSkips(events))], fast=False)
         trader.wait_time_after_creation = CREATION_WAIT
-        await trader._handle_token(_coin())  # noqa: SLF001
+        coin = _coin()
+        arm_trader(trader, [str(coin.mint)], Path(trader._pre_buy_desk_tmp.name))
+        await trader._handle_token(coin)  # noqa: SLF001
     finally:
         asyncio.sleep = real_sleep
         trade_log.save_token_info = original

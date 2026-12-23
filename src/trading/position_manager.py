@@ -43,6 +43,7 @@ from platforms.pumpfun.curve_manager import (
 )
 from trading import trade_log, unresolved
 from trading.base import PendingBuy, TradeResult
+from trading.desk_risk import STOP_LOSS_FRACTION, DeskRisk, stop_price
 from trading.platform_aware import (
     PlatformAwareSeller,
     landed_sale,
@@ -129,6 +130,8 @@ class PositionManager:
     #: Where positions are kept across restarts; None keeps them in memory only.
     #: Also a class default: verifiers build a manager without `__init__`.
     store: PositionStore | None = None
+    #: RISK seat; None keeps the configured exit strategy (offline verifiers).
+    desk_risk: DeskRisk | None = None
     #: Account closes running in their own task, after a sale or for a
     #: position cleared because the wallet no longer holds its coin. They hold
     #: no position slot; shutdown lets them finish rather than stopping them.
@@ -164,8 +167,10 @@ class PositionManager:
         priority_fee_manager: PriorityFeeManager,
         platform_implementations: PlatformImplementations,
         store: PositionStore | None = None,
+        desk_risk: DeskRisk | None = None,
     ) -> None:
         """Set up the manager; without a `store` nothing is written to disk."""
+        self.desk_risk = desk_risk
         self.seller = seller
         self.solana_client = solana_client
         self.wallet = wallet
@@ -203,7 +208,13 @@ class PositionManager:
 
     @property
     def monitors(self) -> bool:
-        """Whether positions are held to an exit; not under manual or marry mode."""
+        """Whether positions are held to an exit; not under manual or marry mode.
+
+        With desk RISK attached, every bought coin is monitored for the -6%
+        stop and the trail, including under `manual` or `marry_mode`.
+        """
+        if self.desk_risk is not None:
+            return True
         return not self.marry_mode and self.exit_strategy in ("tp_sl", "time_based")
 
     def _earlier_sales(self, token_info: TokenInfo) -> Realised:
@@ -1241,6 +1252,15 @@ class PositionManager:
             entry_time: When a resumed position was bought, naive UTC; the hold
                 time and `wait_time_after_buy` count from it. None: bought now.
         """
+        # Desk RISK always holds the -6% stop and the trail, whatever
+        # exit_strategy or marry_mode the YAML names.
+        if self.desk_risk is not None:
+            if self.marry_mode:
+                logger.warning(
+                    "marry_mode cannot skip the desk stop; monitoring anyway"
+                )
+            await self._handle_desk_exit(token_info, buy_result, entry_time)
+            return
         # Choose exit strategy
         if not self.marry_mode:
             if self.exit_strategy == "tp_sl":
@@ -1251,6 +1271,70 @@ class PositionManager:
                 logger.info("Manual exit strategy - position will remain open")
         else:
             logger.info("Marry mode enabled. Skipping sell operation.")
+
+    async def _handle_desk_exit(
+        self,
+        token_info: TokenInfo,
+        buy_result: TradeResult,
+        entry_time: datetime | None = None,
+    ) -> None:
+        """Hold the -6% stop set before entry, and trail after +12%."""
+        entry_price = buy_result.price
+        if entry_price is None:
+            planned = (
+                self.desk_risk.planned_entry(str(token_info.mint))
+                if self.desk_risk is not None
+                else None
+            )
+            entry_price = planned.entry_price if planned is not None else None
+        if entry_price is None:
+            entry_price = await self._first_price(token_info)
+        position = Position.create_from_buy_result(
+            mint=token_info.mint,
+            symbol=token_info.symbol,
+            entry_price=entry_price,
+            quantity=buy_result.amount,
+            quantity_raw=buy_result.amount_raw,
+            take_profit_percentage=None,
+            stop_loss_percentage=STOP_LOSS_FRACTION,
+            max_hold_time=None,
+        )
+        # Fill can differ from the quote the stop was recorded from; the stop
+        # stays -6% from the price actually paid.
+        position.stop_loss_price = stop_price(entry_price)
+        if self.desk_risk is not None:
+            position.trail_distance = self.desk_risk.trail_distance
+            high, armed = self.desk_risk.load_trail(str(token_info.mint))
+            position.high_water_price = high
+            position.trail_armed = armed
+        if entry_time is not None:
+            position.entry_time = entry_time
+        position.realised = self._earlier_sales(token_info)
+        position.cost = cost_basis(
+            buy_result, normalize_quote_mint(token_info.quote_mint)
+        ) or CostBasis(entry_price, from_chain=False)
+
+        logger.info(f"Created position: {position}")
+        quote_label = quote_symbol(normalize_quote_mint(token_info.quote_mint))
+        logger.info(
+            f"Stop loss target: {format_price(position.stop_loss_price)} {quote_label}"
+        )
+        if position.trail_distance is None:
+            logger.warning(
+                f"Trail distance is unset for {token_info.symbol}; "
+                f"the -6% stop still runs"
+            )
+        else:
+            logger.info(
+                f"Trail arms at +12% from entry; distance "
+                f"{position.trail_distance * 100:g}% below the high"
+            )
+
+        await self._monitor_position_until_exit(token_info, position)
+        if self.desk_risk is not None:
+            mint = str(token_info.mint)
+            self.desk_risk.clear_planned_entry(mint)
+            self.desk_risk.clear_trail(mint)
 
     async def _handle_tp_sl_exit(
         self,
@@ -1710,6 +1794,16 @@ class PositionManager:
                 # bounded exit handling next time the feed went down.
                 if current_price > 0:
                     last_known_price = current_price
+                    position.update_trail(current_price)
+                    if (
+                        self.desk_risk is not None
+                        and position.high_water_price is not None
+                    ):
+                        self.desk_risk.save_trail(
+                            str(token_info.mint),
+                            high_water=position.high_water_price,
+                            armed=position.trail_armed,
+                        )
 
                 # Check if position should be exited
                 should_exit, exit_reason = position.should_exit(current_price)
@@ -1896,6 +1990,11 @@ class PositionManager:
         if partial:
             return ExitSellVerdict.PARTIAL
         position.close_position(price, exit_reason)
+        if self.desk_risk is not None and exit_reason in (
+            ExitReason.STOP_LOSS,
+            ExitReason.TRAILING_STOP,
+        ):
+            self.desk_risk.record_stop()
         session.current().add_exit(exit_reason.value)
         logger.info(
             f"Successfully exited position: {exit_reason.value} "

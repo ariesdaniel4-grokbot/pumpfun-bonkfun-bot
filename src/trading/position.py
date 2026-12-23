@@ -6,6 +6,7 @@ from enum import Enum
 
 from solders.pubkey import Pubkey
 
+from trading.desk_risk import trail_arm_price, trailing_stop_price
 from trading.pnl import CostBasis, Realised, format_price
 
 
@@ -14,6 +15,7 @@ class ExitReason(Enum):
 
     TAKE_PROFIT = "take_profit"
     STOP_LOSS = "stop_loss"
+    TRAILING_STOP = "trailing_stop"
     MAX_HOLD_TIME = "max_hold_time"
     MANUAL = "manual"
 
@@ -37,6 +39,12 @@ class Position:
     take_profit_price: float | None = None
     stop_loss_price: float | None = None
     max_hold_time: int | None = None  # seconds
+    #: Fraction of the high the trailing stop sits below; None leaves trail off.
+    trail_distance: float | None = None
+    #: Highest price seen while the position is open.
+    high_water_price: float | None = None
+    #: True once price has reached +12% from entry.
+    trail_armed: bool = False
 
     # Status
     is_active: bool = True
@@ -114,11 +122,33 @@ class Position:
         if self.stop_loss_price and current_price <= self.stop_loss_price:
             return True, ExitReason.STOP_LOSS
 
+        if (
+            self.trail_armed
+            and self.trail_distance is not None
+            and self.high_water_price is not None
+            and current_price
+            <= trailing_stop_price(self.high_water_price, self.trail_distance)
+        ):
+            return True, ExitReason.TRAILING_STOP
+
         # Check max hold time
         if self.should_exit_on_time():
             return True, ExitReason.MAX_HOLD_TIME
 
         return False, None
+
+    def update_trail(self, current_price: float) -> None:
+        """Raise the high-water mark and arm the trail once price is +12%.
+
+        Does nothing when `trail_distance` is unset or `current_price` is not
+        a real price. Arming uses `TRAIL_ARM_FRACTION` (+12% from entry).
+        """
+        if not self.is_active or self.trail_distance is None or current_price <= 0:
+            return
+        if self.high_water_price is None or current_price > self.high_water_price:
+            self.high_water_price = current_price
+        if current_price >= trail_arm_price(self.entry_price):
+            self.trail_armed = True
 
     def should_exit_on_time(self) -> bool:
         """Check the one exit condition that needs no price.

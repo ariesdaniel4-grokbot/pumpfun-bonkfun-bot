@@ -32,6 +32,7 @@ Usage:
 import asyncio
 import logging
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -40,6 +41,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import base58  # noqa: E402
 import yaml  # noqa: E402
+from _desk import arm_trader  # noqa: E402
 from _fakes import _report, _until  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
@@ -101,6 +103,12 @@ class _Run:
         if self.trader.positions.exit_strategy != "manual":
             self.trader.positions.manage = self._manage
         self.trader._cleanup_resources = self._cleanup  # noqa: SLF001
+        self._desk_tmp = tempfile.TemporaryDirectory()
+        arm_trader(
+            self.trader,
+            [str(token.mint) for token in self.tokens],
+            Path(self._desk_tmp.name),
+        )
 
     async def _buy(self, token_info: TokenInfo) -> TradeResult:
         self.events.append(f"buy {token_info.symbol}")
@@ -439,6 +447,15 @@ def check_g_failing_position_ends_alone() -> bool:
 
 async def _check_h() -> list[str]:
     run = _Run("ABC", exit_strategy="manual")
+
+    async def hold_for_stop(
+        token_info: TokenInfo, _buy: TradeResult, **_kwargs: object
+    ) -> None:
+        # Desk RISK monitors the -6% stop even under manual; this check only
+        # asks that every coin is still bought. End the hold so start can finish.
+        run.events.append(f"hold {token_info.symbol}")
+
+    run.trader.positions.manage = hold_for_stop
     start = asyncio.create_task(run.trader.start())
     await _until(lambda: len(run.bought()) == 3)  # noqa: PLR2004
     run.listener.stop.set()

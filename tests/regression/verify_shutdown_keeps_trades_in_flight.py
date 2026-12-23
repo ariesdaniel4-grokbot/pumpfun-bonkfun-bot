@@ -104,6 +104,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import base58  # noqa: E402
 import httpx2  # noqa: E402
+from _desk import arm_trader  # noqa: E402
 from _fakes import _deltas, _report, _until  # noqa: E402
 from solana.rpc.core import RPCException  # noqa: E402
 from solders.hash import Hash  # noqa: E402
@@ -413,6 +414,12 @@ class _Run:
                     self.handled.set()
 
             setattr(self.trader, name, handled)
+        self._desk_tmp = tempfile.TemporaryDirectory()
+        arm_trader(
+            self.trader,
+            [str(token.mint) for token in tokens],
+            Path(self._desk_tmp.name),
+        )
 
     async def _nothing(self) -> None:
         return None
@@ -675,8 +682,8 @@ async def _check_e(tmp: Path) -> list[str]:  # noqa: C901
         {"exit_strategy": "manual"},
         status=ConfirmationStatus.UNCONFIRMED,
     )
-    if run.records():
-        problems.append(f"manual: a pending record was written: {run.records()}")
+    if not isinstance(record.get("pending"), dict):
+        problems.append(f"manual: pending buy was not kept for the desk stop: {record}")
     if failed:
         problems.append("manual: an unconfirmed buy was cleaned up, which can burn it")
     return problems
@@ -1035,6 +1042,12 @@ async def _check_i_cleanup(tmp: Path) -> list[str]:
     token = _token("TRACKED")
     run = _Run(tmp / "i3.json", [token], cleanup_mode="post_session")
     run.client.hold(token, RECEIVED_RAW)
+    run.trader.positions.price_check_interval = 0.01
+
+    async def stopped(_token: TokenInfo) -> float:
+        return 0.0001
+
+    run.trader.positions._read_price = stopped  # noqa: SLF001
     run.trader.positions._PENDING_RECHECK = 0.01  # noqa: SLF001
     run.client.status = ConfirmationStatus.UNCONFIRMED
     run.client.outcome = ConfirmationStatus.SUCCESS
@@ -1261,6 +1274,12 @@ async def _check_j(tmp: Path) -> list[str]:
     problems = []
     token = _token("SOLD")
     run = _Run(tmp / "j.json", [token], cleanup_mode="after_sell")
+    run.trader.positions.price_check_interval = 0.01
+
+    async def stopped(_token: TokenInfo) -> float:
+        return 0.0001
+
+    run.trader.positions._read_price = stopped  # noqa: SLF001
     close = _Close()
     with (
         _stubbed_market(),
@@ -1330,6 +1349,12 @@ async def _check_l(tmp: Path) -> list[str]:
     token = _token("HANG")
     run = _Run(tmp / "l.json", [token], cleanup_mode="after_sell")
     run.trader.positions._STOP_BUDGET = 0.3  # noqa: SLF001
+    run.trader.positions.price_check_interval = 0.01
+
+    async def stopped(_token: TokenInfo) -> float:
+        return 0.0001
+
+    run.trader.positions._read_price = stopped  # noqa: SLF001
     close = _Close(settle=3600)
     with (
         _stubbed_market(),

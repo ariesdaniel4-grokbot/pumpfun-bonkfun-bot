@@ -227,6 +227,7 @@ def build_trader_settings(
         exit_strategy=cfg["trade"].get("exit_strategy", "time_based"),
         take_profit_percentage=cfg["trade"].get("take_profit_percentage"),
         stop_loss_percentage=cfg["trade"].get("stop_loss_percentage"),
+        trail_distance=cfg["trade"].get("trail_distance"),
         max_hold_time=cfg["trade"].get("max_hold_time"),
         price_check_interval=cfg["trade"].get("price_check_interval", 10),
         max_exit_sell_attempts=cfg["trade"].get(
